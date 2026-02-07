@@ -1,0 +1,136 @@
+import yfinance as yf
+import pandas as pd
+import mysql.connector
+from datetime import datetime, timedelta, date
+
+# ---------------------------------------
+# CONFIG & NSE HOLIDAYS
+# ---------------------------------------
+TICKER = "^NSEI"
+DB_CONFIG = {"host": "localhost", "user": "root", "password": "Anusuya123", "database": "optiontrading"}
+TOLERANCE = 2.0
+
+nse_holidays = {
+    date(2024, 1, 26), date(2024, 3, 8), date(2024, 3, 25), date(2024, 3, 29),
+    date(2024, 4, 11), date(2024, 4, 17), date(2024, 5, 1), date(2024, 6, 17),
+    date(2024, 8, 15), date(2024, 10, 2), date(2024, 11, 1), date(2024, 11, 15),
+    date(2024, 12, 25), date(2025, 1, 1), date(2025, 1, 26), date(2025, 12, 25),
+    date(2026, 1, 15)
+}
+
+
+# ---------------------------------------
+# HELPERS
+# ---------------------------------------
+def get_previous_trading_day(d):
+    d -= timedelta(days=1)
+    while d.weekday() >= 5 or d in nse_holidays:
+        d -= timedelta(days=1)
+    return d
+
+
+def detect_reversal(row, levels_dict):
+    c_high, c_low, c_open, c_close = float(row['High']), float(row['Low']), float(row['Open']), float(row['Close'])
+    for name, price in levels_dict.items():
+        if abs(c_high - price) <= TOLERANCE or (c_high > price and c_close < price and c_open < price):
+            if c_close < c_open: return "REJECTION (Resistance) ↓", name
+        if abs(c_low - price) <= TOLERANCE or (c_low < price and c_close > price and c_open > price ):
+            if c_close > c_open: return "REJECTION (Support) ↑", name
+    return "Normal", None
+
+
+# ---------------------------------------
+# MAIN EXECUTION
+# ---------------------------------------
+conn = mysql.connector.connect(**DB_CONFIG)
+cursor = conn.cursor()
+
+trading_date = date(2026, 1, 20)
+previous_date = get_previous_trading_day(trading_date)
+
+# 1. DOWNLOAD DATA
+# Fetch 1m data for the specific days
+data = yf.download(TICKER, start=previous_date - timedelta(days=1), end=trading_date + timedelta(days=1), interval="1m",
+                   auto_adjust=False, progress=False)
+if isinstance(data.columns, pd.MultiIndex): data.columns = [c[0] for c in data.columns]
+data['trade_dt'] = pd.to_datetime(data.index)
+data['trade_date'] = data['trade_dt'].dt.date
+
+# Fetch 6mo daily data for Weekly/Monthly levels
+df_hist = yf.download(TICKER, period="6mo", interval="1d", auto_adjust=False, progress=False)
+if isinstance(df_hist.columns, pd.MultiIndex): df_hist.columns = [c[0] for c in df_hist.columns]
+
+# 2. CALCULATE LEVELS
+prev_data = data[data['trade_date'] == previous_date]
+today_data = data[data['trade_date'] == trading_date].copy()
+if prev_data.empty or today_data.empty: raise Exception("Data missing for calculation")
+
+high, low, close = prev_data['High'].max(), prev_data['Low'].min(), prev_data['Close'].iloc[-1]
+print(high,low,close)
+pivot = (high + low + close) / 3
+bc = (high + low) / 2
+tc = (2 * pivot) - bc
+r1, s1 = (2 * pivot) - low, (2 * pivot) - high
+r2, s2 = pivot + (high - low), pivot - (high - low)
+r3, s3 = high + 2 * (pivot - low), low - 2 * (high - pivot)
+r4, s4 = high + 3 * (pivot - low), low - 3 * (high - pivot)
+# Weekly
+weekly = df_hist.resample('W-FRI').agg({'High': 'max', 'Low': 'min', 'Close': 'last'}).dropna()
+pw = weekly.iloc[-2]
+wpivot = (pw['High'] + pw['Low'] + pw['Close']) / 3
+wbc, wtc = (pw['High'] + pw['Low']) / 2, (2 * wpivot) - ((pw['High'] + pw['Low']) / 2)
+wr1, ws1 = (2 * wpivot) - pw['Low'], (2 * wpivot) - pw['High']
+wr2, ws2 = wpivot + (pw['High']  - pw['Low']), wpivot - (pw['High']  - pw['Low'])
+wr3, ws3 = pw['High']  + 2 * (wpivot - pw['Low']), pw['Low'] - 2 * (pw['High']  - wpivot)
+wr4, ws4 = pw['High']  + 3 * (wpivot - pw['Low']), pw['Low'] - 3 * (pw['High']  - wpivot)
+# Monthly
+monthly = df_hist.resample('ME').agg({'High': 'max', 'Low': 'min', 'Close': 'last'}).dropna()
+pm = monthly.iloc[-2]
+mpivot = (pm['High'] + pm['Low'] + pm['Close']) / 3
+mbc, mtc = (pm['High'] + pm['Low']) / 2, (2 * mpivot) - ((pm['High'] + pm['Low']) / 2)
+mr1, ms1 = (2 * mpivot) - pm['Low'], (2 * mpivot) - pm['High']
+mr2, ms2 = mpivot + (pw['High']  - pm['Low']), mpivot - (pm['High']  - pm['Low'])
+mr3, ms3 = pm['High']  + 2 * (mpivot - pm['Low']), pm['Low'] - 2 * (pm['High']  - mpivot)
+mr4, ms4 = pm['High']  + 3 * (mpivot - pm['Low']), pm['Low'] - 3 * (pm['High']  - mpivot)
+
+all_levels = {'PIVOT': pivot, 'BC': bc, 'TC': tc, 'R1': r1, 'S1': s1, 'R2': r2, 'S2': s2, 'W_PP': wpivot, 'M_PP': mpivot, 'PDH': high,
+              'PDL': low}
+print(r1)
+# 3. GENERATE SIGNALS & INSERT
+today_data.set_index('trade_dt', inplace=True)
+df_5min = today_data.resample('5min').agg(
+    {'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'}).dropna().reset_index()
+
+signals_to_db = []
+prev_h, prev_l = None, None
+print(all_levels)
+print(f"\n{'Time':<10} | {'Trend':<8} | {'Status':<25} | {'Level'}")
+for _, row in df_5min.iterrows():
+    # Adjust for IST
+    ist_dt = row['trade_dt'] + pd.Timedelta(hours=5, minutes=30)
+    rev_status, level_name = detect_reversal(row, all_levels)
+
+    trend = "UP ↑" if prev_h and row['High'] > prev_h and row['Low'] > prev_l else "DOWN ↓" if prev_h and row[
+        'High'] < prev_h and row['Low'] < prev_l else "Side"
+    print(f"{ist_dt.time()} | {trend:<8} | {rev_status:<25} | {level_name}")
+
+    if rev_status != "Normal":
+        signals_to_db.append((
+            ist_dt.date(), ist_dt.time(),
+            "SELL" if "Resistance" in rev_status else "BUY",
+            "Pivot", level_name, ist_dt.time(), float(row['Close']),
+            "PUT" if "Resistance" in rev_status else "CALL",
+            f"NIFTY_{ist_dt.date()}_OPT", float(row['High'] + 5 if "Res" in rev_status else row['Low'] - 5),
+            float(row['Close'] - 30 if "Res" in rev_status else row['Close'] + 30), date(2026, 1, 8)
+        ))
+    prev_h, prev_l = row['High'], row['Low']
+
+# 4. DB COMMIT
+if signals_to_db:
+    insert_sql = "INSERT INTO option_trading_signals (signal_date, signal_time, Buy_or_Sell, support_line_name, resistance_line_name, time_for_buy_or_sell, nifty_price_level, call_or_put, trigger_option_name, trigger_option_stop_loss, trigger_option_target_price, trigger_option_expiry) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE nifty_price_level=VALUES(nifty_price_level)"
+    cursor.executemany(insert_sql, signals_to_db)
+    conn.commit()
+
+print("✅ Processing Complete.")
+cursor.close()
+conn.close()
